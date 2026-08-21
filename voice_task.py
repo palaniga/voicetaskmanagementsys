@@ -30,11 +30,6 @@ try:
 except ImportError:  # pragma: no cover - optional dependency for test environments
     pyaudio = None
 
-try:
-    import pyttsx3
-except ImportError:  # pragma: no cover - optional dependency for test environments
-    pyttsx3 = None
-
 
 def load_environment_file(env_path: Optional[Path] = None) -> None:
     path = env_path or Path(__file__).resolve().parent / ".env"
@@ -57,6 +52,68 @@ VIKUNJA_API_TOKEN = os.getenv("VIKUNJA_API_TOKEN", "")
 VIKUNJA_PROJECT_ID = os.getenv("VIKUNJA_PROJECT_ID", "1")
 TASKS_FILE = Path(__file__).resolve().parent / "files" / "tasks.json"
 DEFAULT_SOURCE_LANGUAGE = os.getenv("SOURCE_LANGUAGE", "hi-IN")
+SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "")
+SARVAM_BASE_URL = os.getenv("SARVAM_BASE_URL", "https://api.sarvam.ai")
+
+
+def _sarvam_headers() -> dict:
+    if not SARVAM_API_KEY:
+        raise RuntimeError("SARVAM_API_KEY is not configured. Add it to your .env file.")
+    return {"api-subscription-key": SARVAM_API_KEY}
+
+
+def transcribe_audio(audio_bytes: bytes, filename: str, content_type: str, source_language: str) -> dict:
+    """Use Sarvam Saaras v3 to transcribe and translate short recorded audio."""
+    if not audio_bytes:
+        raise ValueError("Audio is required")
+
+    files = {"file": (filename or "recording.webm", audio_bytes, content_type or "audio/webm")}
+    data = {
+        "model": "saaras:v3",
+        "language_code": source_language or "unknown",
+        "mode": "translate",
+    }
+    try:
+        response = requests.post(
+            f"{SARVAM_BASE_URL}/speech-to-text", headers=_sarvam_headers(), files=files, data=data, timeout=45
+        )
+        response.raise_for_status()
+        result = response.json()
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Sarvam speech-to-text request failed: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError("Sarvam speech-to-text returned an invalid response") from exc
+
+    transcript = (result.get("transcript") or "").strip()
+    if not transcript:
+        raise RuntimeError("Sarvam speech-to-text returned no transcript")
+    return {"text": transcript, "language_code": result.get("language_code", source_language)}
+
+
+def synthesize_speech(text: str, language_code: str = "en-IN") -> str:
+    """Return Sarvam Bulbul v3 WAV audio as a base64 string."""
+    if not text.strip():
+        raise ValueError("Text is required")
+    payload = {
+        "model": "bulbul:v3",
+        "text": text[:2500],
+        "language_code": language_code,
+        "speaker": "shubh",
+        "output_audio_codec": "wav",
+    }
+    try:
+        response = requests.post(f"{SARVAM_BASE_URL}/text-to-speech", headers={**_sarvam_headers(), "Content-Type": "application/json"}, json=payload, timeout=45)
+        response.raise_for_status()
+        result = response.json()
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Sarvam text-to-speech request failed: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError("Sarvam text-to-speech returned an invalid response") from exc
+
+    audios = result.get("audios") or []
+    if not audios:
+        raise RuntimeError("Sarvam text-to-speech returned no audio")
+    return audios[0]
 
 
 def build_task_payload(title: str, description: str) -> dict:
@@ -181,21 +238,12 @@ def listen_for_speech(source_language: str, timeout: int = 10) -> str:
         print("Listening for your task request...")
         audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=10)
 
-    try:
-        return recognizer.recognize_google(audio, language=source_language)
-    except sr.UnknownValueError as exc:
-        raise RuntimeError("Speech was not understood clearly") from exc
-    except sr.RequestError as exc:
-        raise RuntimeError(f"Speech recognition service error: {exc}") from exc
+    return transcribe_audio(audio.get_wav_data(), "recording.wav", "audio/wav", source_language)["text"]
 
 
-def speak(text: str) -> None:
-    if pyttsx3 is None:
-        return
-
-    engine = pyttsx3.init()
-    engine.say(text)
-    engine.runAndWait()
+def speak(text: str) -> str:
+    """Generate confirmation speech through Sarvam (used by API consumers)."""
+    return synthesize_speech(text)
 
 
 def extract_task_details(voice_text: str) -> tuple[str, str]:
@@ -241,7 +289,8 @@ def main() -> int:
 
     print(f"Recognized text: {raw_text}")
 
-    result = process_voice_text(raw_text, args.source_language)
+    # Saaras v3 returns English text because listen_for_speech uses mode="translate".
+    result = process_voice_text(raw_text, "en-IN")
     print(f"English version: {result['english_text']}")
     print("Task created successfully")
 

@@ -34,3 +34,28 @@ def test_voice_task_endpoint_returns_created(monkeypatch, client):
 
     assert response.status_code == 201
     assert response.get_json()["result"]["task"]["title"] == "Review deployment"
+
+
+def test_transcribe_endpoint_uses_sarvam_service(monkeypatch, client):
+    monkeypatch.setattr(
+        app_module,
+        "transcribe_audio",
+        lambda audio, filename, content_type, language: {"text": "Review deployment", "language_code": language},
+    )
+
+    response = client.post(
+        "/api/transcribe",
+        data={"audio": (__import__("io").BytesIO(b"audio"), "recording.webm"), "source_language": "hi-IN"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["text"] == "Review deployment"
+
+
+def test_speak_endpoint_returns_sarvam_audio(monkeypatch, client):
+    monkeypatch.setattr(app_module, "synthesize_speech", lambda text, language: "base64-audio")
+
+    response = client.post("/api/speak", json={"text": "Task created"})
+
+    assert response.status_code == 200
+    assert response.get_json()["audio"] == "base64-audio"
